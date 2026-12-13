@@ -11,16 +11,16 @@
 
 ## 1. Architecture review
 
-**Verdict: the architecture is suitable.** It removes every single point of failure on the application path (VIP, load balancer, application, cache, database, consensus store). Nine changes are recommended; the rest of this guide already implements them.
+**Verdict: the architecture is suitable.** It removes every single point of failure on the application path (VIP, load balancer, application, cache, database, consensus store). Nine points are raised below; the rest of this guide implements them.
 
 | # | Finding | Recommendation |
 | --- | --- | --- |
-| 1 | Psono's cache setting accepts a single Redis URL and is not Sentinel-aware. | Keep Sentinel for election, but put HAProxy in front of Redis (it routes only to the node reporting `role:master`) on the Database VIP, port 6379. |
-| 2 | Swarm's routing mesh adds a hidden hop and weak health awareness. | Run Psono as a **global** Swarm service (one task per node), publish port 10200 in **host** mode, and let HAProxy health-check the three nodes directly. |
-| 3 | `settings.yaml` bind-mounted from disk must be identical on three nodes. | Store it as a **Swarm secret** and `config.json` as a **Swarm config**: one source of truth, distributed automatically. |
-| 4 | Two VIPs both landing on the same node would concentrate load and failure impact. | Two VRRP instances with opposite priorities: Application VIP prefers VM01, Database VIP prefers VM02. Both track the HAProxy process. |
-| 5 | Default Patroni replication is asynchronous, so a failover can lose the last transactions. | Enable `synchronous_mode` (non-strict): near-zero data loss, and writes still continue if both replicas are down. |
-| 6 | etcd co-located with PostgreSQL is acceptable for three nodes, but quorum is critical. | Keep etcd data on `/db`, firewall 2379/2380 to the three nodes only. If two etcd members are lost, Patroni demotes the primary (read-only outage). Plan for it. |
+| 1 | Psono discovers the Redis master through Redis Sentinel itself (`CACHE_REDIS_SENTINEL`), so it needs no proxy in front of Redis. | Point Psono at the three Sentinels and keep Redis and Sentinel on every node. Psono tasks must be able to reach the Sentinel and Redis node addresses. Source: [Psono cache documentation](https://doc.psono.com/admin/configuration/cache.html). |
+| 2 | Swarm's routing mesh adds a hidden hop and weak health awareness. | Run Psono as a **global** Swarm service, publish port 10200 in **host** mode, constrain it to nodes labelled `psono=true`, and update with `stop-first` so the host port never conflicts. HAProxy health-checks the three nodes directly. |
+| 3 | `settings.yaml` bind-mounted from disk must be identical on three nodes. | Store `settings.yaml` as a **Swarm secret** and `config.json` as a **Swarm config**: one source of truth, distributed automatically. Verify that your exact image reads both files from read-only mounts (section 11.3). |
+| 4 | Two VIPs both landing on the same node would concentrate load and failure impact. | Two VRRP instances with separate IDs and opposite priorities: Application VIP prefers VM01, Database VIP prefers VM02. Both track a HAProxy health endpoint (not just the process) and use `nopreempt`. Each node must be able to carry both VIPs. |
+| 5 | Default Patroni replication is asynchronous, so a failover can lose the last transactions. | Use strict synchronous replication (`synchronous_mode_strict`, one synchronous standby): durability is chosen over write availability. Writes wait if no synchronous standby is available. Losing two VMs also loses etcd quorum, so non-strict mode would not keep writes available there either. |
+| 6 | etcd shares the `/db` disk with PostgreSQL and is sensitive to disk latency; without etcd quorum the database stops. | Enable TLS, firewall 2379/2380 to the three nodes, enable auto-compaction and snapshots, and monitor fsync latency (section 6). Give etcd its own small virtual disk if latency alerts appear. Without quorum Patroni demotes the primary and HAProxy has no writable backend, so Psono loses database connectivity completely, not only write access. `failsafe_mode` helps only while all Patroni members stay reachable. |
 | 7 | The design has no backup target outside the VMs. | Nightly `pg_dump` plus an encrypted config backup, copied **off-cluster**. Optionally add WAL archiving (pgBackRest) later for point-in-time recovery. |
 | 8 | Psono file-transfer repositories on local disk are not shared between nodes. | If file repositories are used, move them to S3-compatible or shared storage. Verify before cutover. |
 | 9 | `latest` image tags make rebuilds non-reproducible. | Pin the same Psono image version your current server runs, then upgrade deliberately. |
@@ -45,7 +45,7 @@ Node IPs are examples; substitute your own. Define them in your notes before sta
 | --- | --- | --- |
 | Application VIP | 192.168.10.200:443 (DNS name e.g. `psono.example.com`) | HAProxy, then Psono on port 10200 of each node |
 | Database VIP | 192.168.10.100:5000 | HAProxy, then the current Patroni leader |
-| Redis (via Database VIP) | 192.168.10.100:6379 | HAProxy, then the current Redis master |
+| Redis Sentinel | 192.168.10.11, .12 and .13 on port 26379 (no VIP) | Psono asks the Sentinels for the current Redis master |
 
 | Port | Protocol | Purpose | Allowed from |
 | --- | --- | --- | --- |
@@ -180,7 +180,7 @@ Expect three nodes, all `Ready`: one `Leader` and two `Reachable`. Three manager
 
 ## 6. etcd (cluster state store)
 
-Patroni keeps its leader lock in etcd. Three members tolerate the loss of one.
+Patroni keeps its leader lock in etcd. Three members tolerate the loss of one. etcd is sensitive to disk latency and shares the `/db` disk with PostgreSQL here, so section 6.5 adds the monitoring that tells you when it needs a disk of its own.
 
 ### 6.1 Install  **\[ALL NODES\]**
 
@@ -191,40 +191,123 @@ rm -rf /var/lib/etcd/default
 chown etcd:etcd /db/etcd && chmod 700 /db/etcd
 ```
 
-### 6.2 Configure  **\[PER NODE\]**
+### 6.2 TLS certificates  **\[VM01 ONLY\]**, then copied to the other nodes
+
+All etcd client and peer traffic is encrypted and authenticated with certificates from a private CA. Patroni later uses the same client certificate.
+
+```bash
+mkdir -p /root/pki && cd /root/pki && umask 077
+openssl req -x509 -newkey rsa:4096 -nodes -keyout ca.key -out ca.crt -days 3650 -subj '/CN=psono-etcd-ca'
+
+for n in vm01:192.168.10.11 vm02:192.168.10.12 vm03:192.168.10.13; do
+  name=${n%%:*}; ip=${n##*:}
+  openssl req -newkey rsa:2048 -nodes -keyout $name.key -out $name.csr -subj "/CN=$name"
+  printf 'subjectAltName=DNS:%s,IP:%s,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n' $name $ip > $name.ext
+  openssl x509 -req -in $name.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out $name.crt -days 825 -extfile $name.ext
+done
+
+openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj '/CN=patroni'
+printf 'extendedKeyUsage=clientAuth\n' > client.ext
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt -days 825 -extfile client.ext
+
+for n in vm02 vm03; do
+  ssh root@$n 'mkdir -p /root/pki'
+  scp ca.crt client.crt client.key $n.crt $n.key root@$n:/root/pki/
+done
+```
+
+Afterwards move `ca.key` to offline storage and delete it from the server: it is needed again only to issue or renew certificates. Server and client certificates are valid for 825 days; put the renewal date in your calendar.
+
+### 6.3 Install certificates and configure  **\[PER NODE\]**
 
 Change only the first line on each node (vm02 / 192.168.10.12, vm03 / 192.168.10.13).
 
 ```bash
 NODE_NAME=vm01; NODE_IP=192.168.10.11
 
+install -d -o etcd -g etcd -m 700 /etc/etcd/pki
+install -o etcd -g etcd -m 644 /root/pki/ca.crt /etc/etcd/pki/ca.crt
+install -o etcd -g etcd -m 644 /root/pki/${NODE_NAME}.crt /etc/etcd/pki/server.crt
+install -o etcd -g etcd -m 600 /root/pki/${NODE_NAME}.key /etc/etcd/pki/server.key
+
 cat > /etc/default/etcd <<EOF
 ETCD_NAME=${NODE_NAME}
 ETCD_DATA_DIR=/db/etcd
-ETCD_LISTEN_PEER_URLS=http://${NODE_IP}:2380
-ETCD_LISTEN_CLIENT_URLS=http://${NODE_IP}:2379,http://127.0.0.1:2379
-ETCD_INITIAL_ADVERTISE_PEER_URLS=http://${NODE_IP}:2380
-ETCD_ADVERTISE_CLIENT_URLS=http://${NODE_IP}:2379
-ETCD_INITIAL_CLUSTER=vm01=http://192.168.10.11:2380,vm02=http://192.168.10.12:2380,vm03=http://192.168.10.13:2380
+ETCD_LISTEN_PEER_URLS=https://${NODE_IP}:2380
+ETCD_LISTEN_CLIENT_URLS=https://${NODE_IP}:2379,https://127.0.0.1:2379
+ETCD_LISTEN_METRICS_URLS=http://127.0.0.1:2381
+ETCD_INITIAL_ADVERTISE_PEER_URLS=https://${NODE_IP}:2380
+ETCD_ADVERTISE_CLIENT_URLS=https://${NODE_IP}:2379
+ETCD_INITIAL_CLUSTER=vm01=https://192.168.10.11:2380,vm02=https://192.168.10.12:2380,vm03=https://192.168.10.13:2380
 ETCD_INITIAL_CLUSTER_STATE=new
 ETCD_INITIAL_CLUSTER_TOKEN=psono-etcd-1
+ETCD_CERT_FILE=/etc/etcd/pki/server.crt
+ETCD_KEY_FILE=/etc/etcd/pki/server.key
+ETCD_TRUSTED_CA_FILE=/etc/etcd/pki/ca.crt
+ETCD_CLIENT_CERT_AUTH=true
+ETCD_PEER_CERT_FILE=/etc/etcd/pki/server.crt
+ETCD_PEER_KEY_FILE=/etc/etcd/pki/server.key
+ETCD_PEER_TRUSTED_CA_FILE=/etc/etcd/pki/ca.crt
+ETCD_PEER_CLIENT_CERT_AUTH=true
+ETCD_AUTO_COMPACTION_MODE=periodic
+ETCD_AUTO_COMPACTION_RETENTION=1h
+ETCD_HEARTBEAT_INTERVAL=250
+ETCD_ELECTION_TIMEOUT=2500
+EOF
+
+cat > /etc/profile.d/etcdctl.sh <<'EOF'
+export ETCDCTL_API=3
+export ETCDCTL_ENDPOINTS=https://192.168.10.11:2379,https://192.168.10.12:2379,https://192.168.10.13:2379
+export ETCDCTL_CACERT=/root/pki/ca.crt
+export ETCDCTL_CERT=/root/pki/client.crt
+export ETCDCTL_KEY=/root/pki/client.key
 EOF
 ```
 
-### 6.3 Start and verify  **\[ALL NODES\]**, then check from any one
+The heartbeat and election timeouts are longer than etcd's defaults (100 ms and 1000 ms) so that short disk or network latency spikes do not trigger elections. Patroni's 30-second TTL absorbs the slightly slower etcd failover. Auto-compaction keeps the etcd database from growing without bound.
+
+### 6.4 Start and verify  **\[ALL NODES\]**
 
 Start all three within a minute or so of each other; the first member waits for a quorum.
 
 ```bash
 systemctl enable --now etcd
-
-export ETCDCTL_API=3
-EP=http://192.168.10.11:2379,http://192.168.10.12:2379,http://192.168.10.13:2379
-etcdctl --endpoints=$EP endpoint health
-etcdctl --endpoints=$EP member list
+source /etc/profile.d/etcdctl.sh
+etcdctl endpoint health
+etcdctl member list
+etcdctl endpoint status --write-out=table
 ```
 
-All three endpoints must report `healthy`. Etcd here uses plain HTTP inside the cluster network; anyone who can reach port 2379 can rewrite cluster state, so the firewall in section 15 is mandatory. For stricter environments add TLS to etcd and Patroni.
+All three endpoints must report `healthy`, and exactly one member is the leader. Port 2379/2380 access is additionally limited to the three nodes by the firewall in section 15.
+
+### 6.5 Snapshots, maintenance and monitoring  **\[ALL NODES\]**
+
+Patroni rebuilds its state from the running members, so a snapshot is a safety net rather than the primary recovery path. Snapshots are written to `/data/backup`, not to the etcd disk.
+
+```bash
+cat > /usr/local/sbin/etcd-snapshot.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+source /etc/profile.d/etcdctl.sh
+DEST=/data/backup/etcd
+mkdir -p "$DEST" && chmod 700 "$DEST"
+ETCDCTL_ENDPOINTS=https://127.0.0.1:2379 etcdctl snapshot save "$DEST/etcd-$(date +%Y%m%d-%H%M%S).db"
+find "$DEST" -type f -mtime +7 -delete
+EOF
+chmod 700 /usr/local/sbin/etcd-snapshot.sh
+echo '15 3 * * * root /usr/local/sbin/etcd-snapshot.sh >> /var/log/etcd-snapshot.log 2>&1' > /etc/cron.d/etcd-snapshot
+```
+
+Include `/data/backup/etcd` in the off-cluster copy from section 13. If the database size metric grows, defragment one member at a time with `etcdctl --endpoints=https://127.0.0.1:2379 defrag`.
+
+Monitor these metrics (served on `http://127.0.0.1:2381/metrics` on each node) and alert on them:
+
+- `etcd_disk_wal_fsync_duration_seconds`: the 99th percentile should stay below 10 ms.
+- `etcd_server_leader_changes_seen_total`: any increase outside planned work needs an explanation.
+- `etcd_server_has_leader`: must be 1 on every member.
+- `etcd_mvcc_db_total_size_in_bytes`: steady growth means compaction is not keeping up.
+
+**Disk contention with PostgreSQL.** etcd waits for every write to reach disk. Heavy PostgreSQL activity on the same disk (checkpoints, WAL bursts, `pg_basebackup` when a replica is rebuilt, and the leader reading its data during `pg_dump`) can delay those writes, and slow fsyncs cause etcd elections and, in turn, Patroni leader loss. This design already keeps dumps and snapshots off `/db` and tolerates spikes with the longer timeouts above. If the fsync metric stays above 10 ms at the 99th percentile, or leader changes coincide with backups, give etcd its own small virtual disk on fast storage (for example 8 GB, mounted with a `RequiresMountsFor` dependency). That is a deliberate exception to the two-disk layout.
 
 ## 7. PostgreSQL 16 and Patroni
 
@@ -242,9 +325,17 @@ chown -R postgres:postgres /db/postgresql /db/patroni /db/backup
 chmod 700 /db/postgresql/16 /db/patroni
 ```
 
+Install the Patroni client certificate created in section 6.2 (the `postgres` user exists now):
+
+```bash
+install -d -o postgres -g postgres -m 700 /db/patroni/pki
+install -o postgres -g postgres -m 644 /root/pki/ca.crt /root/pki/client.crt /db/patroni/pki/
+install -o postgres -g postgres -m 600 /root/pki/client.key /db/patroni/pki/
+```
+
 ### 7.2 Patroni configuration  **\[PER NODE\]**
 
-The four passwords must be **identical on all three nodes**. Only `NODE_NAME` and `NODE_IP` differ.
+The three passwords must be **identical on all three nodes**. Only `NODE_NAME` and `NODE_IP` differ.
 
 ```bash
 NODE_NAME=vm01; NODE_IP=192.168.10.11
@@ -266,6 +357,10 @@ restapi:
 
 etcd3:
   hosts: 192.168.10.11:2379,192.168.10.12:2379,192.168.10.13:2379
+  protocol: https
+  cacert: /db/patroni/pki/ca.crt
+  cert: /db/patroni/pki/client.crt
+  key: /db/patroni/pki/client.key
 
 bootstrap:
   dcs:
@@ -274,6 +369,7 @@ bootstrap:
     retry_timeout: 10
     maximum_lag_on_failover: 1048576
     synchronous_mode: true
+    failsafe_mode: true
     postgresql:
       use_pg_rewind: true
       use_slots: true
@@ -338,6 +434,8 @@ systemctl cat patroni | head -20        # confirm the drop-in is applied
 
 Application connections reach PostgreSQL through HAProxy, so PostgreSQL sees them from the node addresses; the `psono` rule therefore covers the node subnet.
 
+The `bootstrap.dcs` values are read only when the cluster is first created; change them later with `patronictl edit-config` (section 7.4). `failsafe_mode` lets the primary keep running if etcd becomes unreachable while every Patroni member still answers; it does not help when a whole VM is lost.
+
 ### 7.3 Bootstrap the cluster  **start with \[VM01 ONLY\], then the others one by one**
 
 Order matters: the first node initialises the database; the others clone it.
@@ -365,9 +463,21 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8008/primary    # 200 
 
 Confirm the data really lives on the dedicated disk: `df -h /db` should grow, and `ls /var/lib/postgresql` should hold no cluster data.
 
+### 7.4 Strict synchronous replication  **\[ONCE, after all three nodes are running\]**
+
+Strict mode is switched on only now: with no standby yet it would make commits wait during bootstrap.
+
+```bash
+patronictl -c /db/patroni/patroni.yml edit-config --set synchronous_mode_strict=true --set synchronous_node_count=1 --force
+patronictl -c /db/patroni/patroni.yml show-config | grep -E 'synchronous|failsafe'
+patronictl -c /db/patroni/patroni.yml list      # one Sync Standby
+```
+
+A commit is acknowledged only after one standby has it, and if no standby can act as the synchronous one, writes **wait** instead of silently becoming asynchronous. For a password manager this chooses durability over write availability. If you prefer the application to stay writable at the cost of a small loss window, set `synchronous_mode_strict=false`.
+
 ## 8. HAProxy
 
-One **identical** `haproxy.cfg` on every node: it binds the VIP addresses (allowed by `ip_nonlocal_bind`) and routes to healthy backends only. It serves three things: HTTPS for Psono, the PostgreSQL leader, and the Redis master.
+One **identical** `haproxy.cfg` on every node: it binds the VIP addresses (allowed by `ip_nonlocal_bind`) and routes to healthy backends only. It serves two things: HTTPS for Psono and the PostgreSQL leader. Redis is reached through Sentinel, not through HAProxy.
 
 ### 8.1 Install and certificate  **\[ALL NODES\]**
 
@@ -407,6 +517,11 @@ defaults
     timeout client 60s
     timeout server 60s
 
+# Local health endpoint, used by Keepalived to decide whether this node may hold the VIPs
+frontend fe_health
+    bind 127.0.0.1:8404
+    monitor-uri /healthz
+
 frontend fe_psono_https
     bind 192.168.10.200:443 ssl crt /data/haproxy/certs/psono.pem alpn h2,http/1.1
     option forwardfor
@@ -439,37 +554,15 @@ listen pg_primary
     server vm01 192.168.10.11:5432 check port 8008
     server vm02 192.168.10.12:5432 check port 8008
     server vm03 192.168.10.13:5432 check port 8008
-
-listen redis_master
-    bind 192.168.10.100:6379
-    mode tcp
-    option tcplog
-    timeout client 30m
-    timeout server 30m
-    option tcp-check
-    tcp-check connect
-    tcp-check send AUTH\ __REDIS_PW__\r\n
-    tcp-check expect string +OK
-    tcp-check send PING\r\n
-    tcp-check expect string +PONG
-    tcp-check send info\ replication\r\n
-    tcp-check expect string role:master
-    tcp-check send QUIT\r\n
-    tcp-check expect string +OK
-    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
-    server vm01 192.168.10.11:6379 check
-    server vm02 192.168.10.12:6379 check
-    server vm03 192.168.10.13:6379 check
 EOF
 
-sed -i 's/__REDIS_PW__/<redis_password>/' /etc/haproxy/haproxy.cfg
 sed -i 's/psono.example.com/<your real DNS name>/' /etc/haproxy/haproxy.cfg
 chmod 640 /etc/haproxy/haproxy.cfg
 haproxy -c -f /etc/haproxy/haproxy.cfg
 systemctl enable --now haproxy
 ```
 
-The health-check URL `/server/healthcheck/` is Psono's server health endpoint; confirm it against your image in section 11 and adjust if needed. The `Host` header must match a name allowed in Psono's `ALLOWED_HOSTS`. All backends show `DOWN` until the later components exist; that is expected.
+The health-check URL `/server/healthcheck/` is Psono's documented health endpoint (the server exposes it as /healthcheck/, and the combo image serves the server under /server/). It includes a database read check, so a database outage marks every backend down. Confirm the path against your image in section 11 and adjust if needed. The `Host` header must match a name allowed in Psono's `ALLOWED_HOSTS`. All backends show `DOWN` until the later components exist; that is expected.
 
 ## 9. Keepalived (the two VIPs)  **\[ALL NODES\]**
 
@@ -500,7 +593,7 @@ global_defs {
 }
 
 vrrp_script chk_haproxy {
-    script "/usr/bin/systemctl is-active --quiet haproxy"
+    script "/usr/bin/curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8404/healthz"
     interval 2
     fall 2
     rise 2
@@ -508,6 +601,7 @@ vrrp_script chk_haproxy {
 
 vrrp_instance VI_APP {
     state BACKUP
+    nopreempt
     interface ${IFACE}
     virtual_router_id 51
     priority ${APP_PRIO}
@@ -531,6 +625,7 @@ vrrp_instance VI_APP {
 
 vrrp_instance VI_DB {
     state BACKUP
+    nopreempt
     interface ${IFACE}
     virtual_router_id 52
     priority ${DB_PRIO}
@@ -557,7 +652,7 @@ chmod 600 /etc/keepalived/keepalived.conf
 systemctl enable --now keepalived
 ```
 
-The prefix length (`/24`) must match your network. A higher-priority node reclaims its VIP when it returns (a brief second switch); add `nopreempt` to both instances if you prefer to avoid that.
+The prefix length (`/24`) must match your network. The check queries HAProxy's own health endpoint on `127.0.0.1:8404`, so a hung HAProxy releases its VIPs, not only a stopped one. `nopreempt` keeps a VIP where it is after a failed node returns, which avoids a second, unnecessary switch; the priorities then only decide the initial owner. A VIP can therefore end up on a node that already holds the other one, so every node must have the capacity to carry both VIPs. VIP ownership is independent of which node is the PostgreSQL leader.
 
 ### 9.2 Verify  **\[ALL NODES\]**
 
@@ -569,6 +664,8 @@ PGPASSWORD=<postgres_superuser_password> psql -h 192.168.10.100 -p 5000 -U postg
 ```
 
 The query must return `f` (you reached the leader). If your firewall is already on, allow VRRP (protocol 112) between nodes.
+
+**Validate VIP movement in your virtualization environment.** Stop HAProxy on the node holding a VIP and watch the address move (`ip -br a` on the other nodes). From another host on the same network, confirm the new owner answers (`arping -c 3 192.168.10.200`) and that traffic resumes within seconds. Virtual switches that block gratuitous ARP or MAC changes break VIP failover silently, so check that setting rather than assuming it.
 
 ## 10. Redis and Redis Sentinel (Docker Compose)
 
@@ -651,8 +748,10 @@ Pin the `redis` image tag to the exact patch version you tested.
 ```bash
 docker exec -e REDISCLI_AUTH=$REDIS_PW redis redis-cli info replication | head -5       # VM01: role:master, 2 slaves
 docker exec redis-sentinel redis-cli -p 26379 sentinel master psono-redis | head -20    # num-other-sentinels: 2
-redis-cli -h 192.168.10.100 -p 6379 -a "$REDIS_PW" ping                                 # via HAProxy: PONG
+docker exec redis-sentinel redis-cli -p 26379 sentinel get-master-addr-by-name psono-redis                                 # prints the current master's address
 ```
+
+Psono does not use a Redis proxy: it asks the Sentinels for the current master (section 11.2), so a Redis failover needs no change on the Psono side. Psono tasks must be able to reach every node on ports 26379 and 6379 (see the firewall in section 15).
 
 ## 11. Psono on Docker Swarm
 
@@ -687,10 +786,15 @@ DATABASES:
 
 CACHE_ENABLE: True
 CACHE_REDIS: True
-CACHE_REDIS_LOCATION: 'redis://:<redis_password>@192.168.10.100:6379/0'
+CACHE_REDIS_SENTINEL: True
+CACHE_REDIS_LOCATION: 'redis://:<redis_password>@psono-redis/13'
+CACHE_REDIS_SENTINELS:
+  - ['192.168.10.11', 26379]
+  - ['192.168.10.12', 26379]
+  - ['192.168.10.13', 26379]
 ```
 
-Keep every other value untouched, in particular `SECRET_KEY`, `ACTIVATION_LINK_SECRET`, `DB_SECRET`, `EMAIL_SECRET_SALT`, `PRIVATE_KEY`, `PUBLIC_KEY`, `HOST_URL` and `ALLOWED_HOSTS`. Verify the cache setting names against the Psono documentation for the version you run. The DNS name in `HOST_URL` and `config.json` must remain the one users already use.
+Keep every other value untouched, in particular `SECRET_KEY`, `ACTIVATION_LINK_SECRET`, `DB_SECRET`, `EMAIL_SECRET_SALT`, `PRIVATE_KEY`, `PUBLIC_KEY`, `HOST_URL` and `ALLOWED_HOSTS`. The cache settings follow the Psono cache documentation (section 16). The name psono-redis is the Sentinel service name from the sentinel monitor line in section 10, not a host name, and database 13 must exist (Redis provides databases 0 to 15 by default). If you later set a password on the Sentinels, add a CACHE\_REDIS\_SENTINEL\_KWARGS block with that password. The DNS name in `HOST_URL` and `config.json` must remain the one users already use.
 
 ```bash
 chmod 600 /data/psono/settings.yaml /data/psono/config.json
@@ -706,6 +810,9 @@ The secret and config are stored encrypted inside Swarm's Raft log and delivered
 cd /data/psono
 docker secret create psono_settings_v1 settings.yaml
 docker config create psono_webclient_config_v1 config.json
+
+# allow Psono tasks on all three nodes
+for n in vm01 vm02 vm03; do docker node update --label-add psono=true $n; done
 
 cat > /data/psono/psono-stack.yml <<'EOF'
 services:
@@ -726,6 +833,9 @@ services:
         mode: host
     deploy:
       mode: global
+      placement:
+        constraints:
+          - node.labels.psono == true
       restart_policy:
         condition: any
       update_config:
@@ -744,6 +854,16 @@ EOF
 ```
 
 Replace `<VERSION>` with the exact image tag your current server runs (`docker inspect` on the old container shows it). If the old server uses the Enterprise image (`psono-combo-enterprise`) or separate server and web-client images, use the matching image here. `mode: global` runs exactly one task per node; `mode: host` publishes port 10200 on the node itself, bypassing Swarm's routing mesh.
+
+`stop-first` stops the old task before the new one starts, so the host port 10200 is never claimed twice; during an update that node briefly runs no Psono task and HAProxy routes around it. Port 10200 itself must not be reachable from outside the cluster (section 15.1).
+
+**Check the read-only mounts before relying on them.** Swarm delivers secrets and configs as read-only files. After deployment (section 11.4), confirm on each node that the container sees all three files and that the health check answers:
+
+```bash
+docker exec $(docker ps -q -f name=psono_psono) ls -l /root/.psono_server/settings.yaml /usr/share/nginx/html/config.json /usr/share/nginx/html/portal/config.json
+```
+
+If your exact image needs to write to one of these paths, use a bind mount from `/data/psono` on every node for that file instead. Psono can also read individual keys from Swarm secrets (for example `PSONO_SECRET_KEY_FILE`; see section 16), which keeps the keys out of the YAML file.
 
 ### 11.4 Create the schema and deploy  **\[VM01 ONLY\]**
 
@@ -864,7 +984,7 @@ pg_restore -l "$DEST/psono-db-$STAMP.dump" > /dev/null      # sanity check: the 
 # 2. keys and configuration, encrypted
 FILES=""
 for p in /data/psono /data/haproxy /etc/haproxy /etc/keepalived /db/patroni/patroni.yml \
-         /data/redis/compose.yaml /data/redis/conf /etc/docker/daemon.json /etc/default/etcd; do
+         /data/redis/compose.yaml /data/redis/conf /etc/docker/daemon.json /etc/default/etcd /etc/etcd /db/patroni/pki; do
   [ -e "$p" ] && FILES="$FILES $p"
 done
 tar -czf - $FILES | gpg --batch --yes --symmetric --cipher-algo AES256 \
@@ -927,9 +1047,9 @@ while true; do printf '%s ' "$(date +%T)"; PGPASSWORD=<postgres_superuser_passwo
 | 3 | Node with both VIPs goes down | Reboot the VM holding a VIP | VIP moves; users keep working; node rejoins everything on boot |
 | 4 | Planned database switchover | `patronictl -c /db/patroni/patroni.yml switchover --leader <current> --candidate <other> --force` | New leader in seconds; probe 2 shows the new address after a short gap |
 | 5 | Unplanned database failure | `systemctl stop patroni` on the leader (then, as a harsher test, power off that VM from the hypervisor) | The synchronous standby is promoted within roughly the Patroni TTL (about 30 seconds); no committed data lost. Afterwards `patronictl list` shows the old leader rejoining as replica (use `patronictl reinit psono-pg <node>` if it does not) |
-| 6 | Redis master fails | `docker stop redis` on the master node | Sentinel promotes a replica in about 5 to 10 seconds; `192.168.10.100:6379` follows; Psono keeps serving. The old master rejoins as a replica on restart |
+| 6 | Redis master fails | `docker stop redis` on the master node | Sentinel promotes a replica in about 5 to 10 seconds; `the new master` follows; Psono keeps serving. The old master rejoins as a replica on restart |
 | 7 | One etcd member lost | `systemctl stop etcd` on one node | No impact; restart it afterwards |
-| 8 | Two etcd members lost (**expected outage**) | Stop etcd on two nodes | Patroni demotes the primary: the database becomes read-only until etcd quorum returns. This is by design; confirm the team knows the recovery step (start etcd again) |
+| 8 | Two etcd members lost (**outage when a member is also down**) | Stop etcd on two nodes (Patroni keeps running everywhere); separately, power off two VMs | With failsafe\_mode the primary keeps serving while every Patroni member still answers. If a member is also down (the two-VM case), Patroni demotes the primary and HAProxy has no writable backend: Psono loses database connectivity completely, not only write access, until etcd quorum returns. Confirm the team knows the recovery step (start etcd or the VMs again) |
 | 9 | One Swarm manager lost | Reboot one node | `docker node ls` still works; the other two keep quorum |
 | 10 | Complete node loss | Power off VM01 (VIP holder and probably a leader) | Within about 30 to 40 seconds a real browser login and saving a secret both succeed. Power it on and confirm it heals itself |
 | 11 | Backup restore | Section 13.3 on a scratch environment | A working copy of Psono with real data |
@@ -941,10 +1061,10 @@ patronictl -c /db/patroni/patroni.yml list                   # 1 Leader, 1 Sync 
 docker node ls && docker service ps psono_psono              # all Ready; 3 Running tasks
 ip -br a | grep -E '192.168.10.(100|200)'                    # each VIP on exactly one node
 docker exec redis-sentinel redis-cli -p 26379 sentinel master psono-redis | head -8
-etcdctl --endpoints=$EP endpoint health                       # 3 healthy (EP as in section 6.3)
+etcdctl endpoint health                       # 3 healthy
 ```
 
-**Acceptance:** each scenario above recovers by itself (except 8), with user-visible interruption of well under a minute and no data loss.
+**Acceptance:** each scenario above recovers by itself (except 8, and except stopping PostgreSQL on both replicas at once, where strict synchronous replication deliberately holds writes until one returns), with user-visible interruption of well under a minute and no data loss.
 
 ## 15. Firewall and operations
 
@@ -962,8 +1082,8 @@ for ip in 192.168.10.11 192.168.10.12 192.168.10.13; do      # cluster peers
   ufw allow from $ip to any port 2377,7946,2379,2380,5432,8008,6379,26379,10200 proto tcp
   ufw allow from $ip to any port 7946,4789 proto udp
 done
-# containers (Psono tasks) reach the Database VIP on this node
-ufw allow from 172.16.0.0/12 to any port 5000,6379 proto tcp
+# containers (Psono tasks) reach the Database VIP, Sentinel and Redis on this node
+ufw allow from 172.16.0.0/12 to any port 5000,6379,26379 proto tcp
 
 # VRRP (IP protocol 112) is not a ufw keyword: add it to the first COMMIT block of before.rules
 sed -i '0,/^COMMIT/s//-A ufw-before-input -p 112 -s 192.168.10.0\/24 -j ACCEPT\nCOMMIT/' /etc/ufw/before.rules
@@ -1011,8 +1131,8 @@ This script replaces all existing `DOCKER-USER` rules. Prove it works: from a no
 - **Changing Psono settings:** create a new versioned secret (`psono_settings_v2`), reference it in the stack file, redeploy, then remove the old secret.
 - **OS patching:** one node at a time. For the database leader, run a `patronictl switchover` first; wait for `patronictl list` to be healthy before touching the next node.
 - **Replacing a failed node:** build it with sections 3 to 5, join Swarm, add it to etcd (`etcdctl member remove` / `member add`), then start Patroni (it clones from the leader) and Redis (Sentinel adopts it).
-- **Monitor at least:** `patronictl list` health, HAProxy backend states, Keepalived VIP ownership, disk use of `/data` and `/db`, certificate expiry, Redis and Sentinel status, and the nightly backup file appearing off-cluster.
-- **Optional hardening:** TLS between nodes for etcd and Patroni; SSH keys only; automatic security updates with staggered reboots.
+- **Monitor at least:** `patronictl list` health, HAProxy backend states, Keepalived VIP ownership, disk use of `/data` and `/db`, certificate expiry (including the etcd certificates), etcd fsync latency and leader changes, Redis and Sentinel status, and the nightly backup file appearing off-cluster.
+- **Optional hardening:** TLS for the Patroni REST API (etcd already uses TLS); SSH keys only; automatic security updates with staggered reboots.
 
 ### 15.3 Go-live checklist
 
@@ -1022,3 +1142,11 @@ This script replaces all existing `DOCKER-USER` rules. Prove it works: from a no
 4. DNS points at `192.168.10.200`; certificate valid and monitored.
 5. Firewall enabled and checked from outside the cluster.
 6. Monitoring and alerting active.
+
+## 16. References
+
+Pages opened while preparing this guide (13 December 2026):
+
+- [Psono: cache configuration (standalone Redis and Sentinel)](https://doc.psono.com/admin/configuration/cache.html)
+- [Psono: healthcheck](https://doc.psono.com/admin/other/healthcheck.html)
+- [Psono: Docker secrets](https://doc.psono.com/admin/other/docker-secrets.html)
